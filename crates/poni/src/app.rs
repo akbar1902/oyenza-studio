@@ -2276,7 +2276,12 @@ impl App {
         }
         let Some(m) = self.st.media.clone().filter(|m| !m.title.is_empty()) else { return };
         if let Some(svc) = self.services.as_ref() {
-            self.st.lyrics = LyricsState { track_key: m.track_key.clone(), status: LyricsStatus::Loading, ..Default::default() };
+            let req_dur = if m.timeline.duration_s.is_finite() && m.timeline.duration_s > 0.5 {
+                m.timeline.duration_s.round().min(u32::MAX as f64) as u32
+            } else {
+                0
+            };
+            self.st.lyrics = LyricsState { track_key: m.track_key.clone(), status: LyricsStatus::Loading, requested_duration_s: req_dur, ..Default::default() };
             svc.request_lyrics(&m);
         }
     }
@@ -2536,7 +2541,17 @@ impl App {
                         }
                         let changed = prev_key.as_deref() != Some(s.track_key.as_str());
                         if changed {
-                            self.st.lyrics = LyricsState { track_key: s.track_key.clone(), status: LyricsStatus::Idle, ..Default::default() };
+                            let req_dur = if s.timeline.duration_s.is_finite() && s.timeline.duration_s > 0.5 {
+                                s.timeline.duration_s.round().min(u32::MAX as f64) as u32
+                            } else {
+                                0
+                            };
+                            self.st.lyrics = LyricsState {
+                                track_key: s.track_key.clone(),
+                                status: LyricsStatus::Idle,
+                                requested_duration_s: req_dur,
+                                ..Default::default()
+                            };
                             if self.st.settings.lyrics && !s.title.is_empty() {
                                 if let Some(svc) = self.services.as_ref() {
                                     self.st.lyrics.status = LyricsStatus::Loading;
@@ -2556,6 +2571,27 @@ impl App {
                 if let Some(m) = self.st.media.as_mut() {
                     if m.track_key == track_key {
                         m.timeline = timeline;
+                        // Browsers/YouTube often announce a new track before its
+                        // real duration loads (0 s) or carry a stale/ad duration
+                        // briefly. Once the real length arrives or shifts sharply,
+                        // re-run the lyrics lookup so duration matching and sync
+                        // use the true track length.
+                        let new_dur = if timeline.duration_s.is_finite() && timeline.duration_s > 0.5 {
+                            timeline.duration_s.round().min(u32::MAX as f64) as u32
+                        } else {
+                            0
+                        };
+                        let old_dur = self.st.lyrics.requested_duration_s;
+                        let dur_updated = new_dur > 5 && (old_dur == 0 || old_dur.abs_diff(new_dur) > 5);
+                        if dur_updated && self.st.settings.lyrics && !m.title.is_empty() && self.st.lyrics.track_key == track_key {
+                            self.st.lyrics.requested_duration_s = new_dur;
+                            if let Some(svc) = self.services.as_ref() {
+                                if self.st.lyrics.status != LyricsStatus::Found {
+                                    self.st.lyrics.status = LyricsStatus::Loading;
+                                }
+                                svc.request_lyrics(m);
+                            }
+                        }
                     }
                 }
             }

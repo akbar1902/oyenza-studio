@@ -79,11 +79,22 @@ pub struct LyricsState {
     /// switches the add-on on the first time, and the Music page shows how
     /// it comes in (or offers it, after a switch-off by hand).
     pub wants_ja_readings: bool,
+    /// Rounded duration (seconds) used for the latest lyrics lookup of
+    /// `track_key`; 0 when duration was unknown at request time.
+    pub requested_duration_s: u32,
 }
 
 impl Default for LyricsState {
     fn default() -> Self {
-        Self { track_key: String::new(), status: LyricsStatus::Idle, lyrics: None, source: String::new(), ruby: Vec::new(), wants_ja_readings: false }
+        Self {
+            track_key: String::new(),
+            status: LyricsStatus::Idle,
+            lyrics: None,
+            source: String::new(),
+            ruby: Vec::new(),
+            wants_ja_readings: false,
+            requested_duration_s: 0,
+        }
     }
 }
 

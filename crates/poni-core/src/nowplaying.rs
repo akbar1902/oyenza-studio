@@ -56,6 +56,11 @@ pub fn slider_value(fraction: f64, min: f64, max: f64) -> Option<f64> {
     Some(min + fraction.clamp(0.0, 1.0) * (max - min))
 }
 
+/// YouTube installed as a Chrome / Edge / Brave web app (PWA). Unlike YouTube
+/// Music (`cinhimbnkkaeohfgghhklpknlkffjgod`), its sessions report video titles
+/// ("Artist - Song (Official Video)") with the channel name as artist.
+pub const YOUTUBE_CRX: &str = "agimnkijcamfeangaknmldooml";
+
 /// Whether `app_id` is a web browser (its tabs report video titles with the
 /// channel as artist). Web apps installed from a browser (`…_crx_…`, e.g.
 /// YouTube Music) report proper metadata and don't count. On a Mac `app_id`
@@ -71,6 +76,20 @@ pub fn is_browser(app_id: &str) -> bool {
         || ["chrome", "msedge", "microsoftedge", "brave", "opera", "firefox", "vivaldi"].iter().any(|b| id.contains(b))
         // Safari, Edge, Arc and Dia, Orion, Zen on a Mac.
         || ["com.apple.safari", "com.microsoft.edgemac", "company.thebrowser.", "com.kagi.kagimacos", "app.zen-browser."].iter().any(|b| id.starts_with(b))
+}
+
+/// Whether the session reports video titles with the channel as artist (web
+/// browser tabs and the YouTube web app / PWA, but not YouTube Music or
+/// dedicated music players).
+pub fn is_video_source(app_id: &str, app_name: &str) -> bool {
+    if is_browser(app_id) {
+        return true;
+    }
+    let id = app_id.trim().to_ascii_lowercase();
+    if id.contains(YOUTUBE_CRX) {
+        return true;
+    }
+    app_name.trim().eq_ignore_ascii_case("youtube")
 }
 
 /// The site a browser tab is playing, judged from the browser window's title
@@ -178,6 +197,20 @@ mod tests {
         for id in ["com.spotify.client", "com.apple.Music", "com.google.Chrome.app.cinhimbnkkaeohfgghhklpknlkffjgod"] {
             assert!(!is_browser(id), "{id}");
         }
+    }
+
+    #[test]
+    fn recognises_video_sources_including_youtube_pwa() {
+        // Browser tabs and YouTube PWAs report video titles + channel names.
+        assert!(is_video_source("Chrome", "Chrome"));
+        assert!(is_video_source("Chrome._crx_agimnkijcamfeangaknmldooml", "YouTube"));
+        assert!(is_video_source("MSEdge._crx_agimnkijcamfeangaknmldooml", "YouTube"));
+        assert!(is_video_source("com.google.Chrome.app.agimnkijcamfeangaknmldooml", "YouTube"));
+        assert!(is_video_source("Chrome._crx_unknown", "YouTube"));
+        // YouTube Music, Spotify and Apple Music report proper song metadata.
+        assert!(!is_video_source("Chrome._crx_cinhimbnkkaeohfgghhklpknlkffjgod", "YouTube Music"));
+        assert!(!is_video_source("Spotify.exe", "Spotify"));
+        assert!(!is_video_source(APPLE, "Apple Music"));
     }
 
     #[test]

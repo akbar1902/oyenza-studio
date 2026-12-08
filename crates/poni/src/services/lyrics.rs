@@ -51,7 +51,7 @@ const USER_AGENT: &str = concat!("OyenzaStudio/", env!("CARGO_PKG_VERSION"), " (
 const SOURCE: &str = "LRCLIB";
 const APPLE_SOURCE: &str = "Apple Music";
 /// Minimum gap between two requests to LRCLIB.
-const MIN_GAP: Duration = Duration::from_secs(1);
+const MIN_GAP: Duration = Duration::from_millis(600);
 /// 429 without a usable `Retry-After`.
 const DEFAULT_BACKOFF: Duration = Duration::from_secs(60);
 /// Upper bound for any server-requested back-off.
@@ -108,7 +108,7 @@ impl LyricsService {
                 album: s.album.clone(),
                 duration_s: duration_secs(s.timeline.duration_s),
             },
-            browser: nowplaying::is_browser(&s.app_id),
+            browser: nowplaying::is_video_source(&s.app_id, &s.app_name),
             attempt: 0,
         };
         {
@@ -433,62 +433,160 @@ impl Worker {
         // lookups still run, but a miss is then no longer a sure "no lyrics"
         // and isn't cached.
         let mut server_failed = None;
-        // Plain lyrics found on the way. One signature can hold a plain-only
-        // copy while another copy of the song is synced, so the looser
-        // lookups still run before settling for these.
-        let mut plain: Option<LrclibRecord> = None;
-        // /api/get needs an artist; try the full signature, then without album.
-        if !q.artist.is_empty() {
-            let mut urls = vec![lrclib::get_url(q)];
-            if !q.album.is_empty() {
-                urls.push(lrclib::get_url(&TrackQuery { album: String::new(), ..q.clone() }));
-            }
-            for url in urls {
-                let resp = self.call(job, &url)?;
-                match resp.status {
-                    200 => match lrclib::parse_get(&resp.body) {
-                        Ok(record) if complete(&record) => return Ok(Fetched::Found(record)),
-                        Ok(record) if usable(&record) => {
-                            plain.get_or_insert(record);
-                        }
-                        Ok(_) => {}
-                        Err(e) => return Err(self.bad_reply(job, "/api/get", &e)),
-                    },
-                    // No such signature: try the next, looser one.
-                    404 => {}
-                    // LRCLIB rejected the query shape (e.g. no duration); the
-                    // album-less /api/get would be rejected too, so search.
-                    400 => break,
-                    // A signature LRCLIB doesn't hold sends it to outside
-                    // sources, which can answer 503 while busy; the search
-                    // only reads its own database and usually still works.
-                    s if s >= 500 => {
-                        server_failed = Some(self.http_error(job, s));
-                        break;
-                    }
-                    s => return Err(self.http_error(job, s)),
+        // Fallback record (plain-only or synced with mismatched duration) kept
+        // while looser lookups search for a timing-fitting synced copy.
+        let mut fallback: Option<LrclibRecord> = None;
+
+        // For video sources (browser tabs and YouTube PWA), if the normalized
+        // title still splits into "Artist - Song" (or "Artist「Song」") because
+        // the channel didn't match either side (lyric channel, record label),
+        // try the extracted guesses FIRST before wasting requests on the channel.
+        let guesses = if job.browser { lrclib::title_guesses(q) } else { Vec::new() };
+        let mut candidates: Vec<TrackQuery> = Vec::new();
+        if !guesses.is_empty() {
+            candidates.extend(guesses);
+            candidates.push(q.clone());
+        } else {
+            candidates.push(q.clone());
+        }
+
+        // 1. Fast exact signature lookup via /api/get on the primary candidate.
+        if let Some(first) = candidates.first() {
+            if !first.artist.is_empty() {
+                if let Some(found) = self.try_get(job, first, &mut fallback, &mut server_failed)? {
+                    return Ok(Fetched::Found(found));
                 }
             }
         }
-        let mut searches = vec![q.clone()];
-        // A browser tab whose channel isn't the artist (a lyric-video
-        // channel, a record label): read the title as "Artist - Song", then
-        // as "Song - Artist", and search again.
-        if job.browser {
-            searches.extend(lrclib::title_guesses(q));
+
+        // 2. Structured /api/search (track_name + primary_artist) across all
+        //    candidates, plus bare-title variants for "(OST ...)" / "(From ...)" / "#tag".
+        let mut tried_search: Vec<(String, String)> = Vec::new();
+        for cand in &candidates {
+            if let Some(found) = self.try_search_pair(job, cand, &mut tried_search, &mut fallback, &mut server_failed)? {
+                return Ok(Fetched::Found(found));
+            }
+            let bare = lrclib::bare_title(&cand.title);
+            if !bare.is_empty() && lrclib::fold(&bare) != lrclib::fold(&cand.title) {
+                let bare_q = TrackQuery { title: bare, ..cand.clone() };
+                if let Some(found) = self.try_search_pair(job, &bare_q, &mut tried_search, &mut fallback, &mut server_failed)? {
+                    return Ok(Fetched::Found(found));
+                }
+            }
         }
-        for sq in &searches {
-            if let Some(record) = self.search(job, sq, &mut server_failed)? {
-                if complete(&record) {
+
+        // 3. Free-text /api/search?q=... fallback (same endpoint as lrclib.net's
+        //    website search). Catches punctuation, collaboration and script
+        //    differences missed by strict field searches.
+        let mut tried_q: Vec<String> = Vec::new();
+        for cand in candidates.iter().take(2) {
+            let bare = lrclib::bare_title(&cand.title);
+            let title_part = if bare.is_empty() { cand.title.as_str() } else { bare.as_str() };
+            let artist_part = lrclib::primary_artist(&cand.artist);
+            let text = if artist_part.is_empty() {
+                title_part.to_string()
+            } else {
+                format!("{title_part} {artist_part}")
+            };
+            let key = lrclib::fold(&text);
+            if key.is_empty() || tried_q.contains(&key) {
+                continue;
+            }
+            tried_q.push(key);
+            if let Some(record) = self.search_q(job, &text, cand, &mut server_failed)? {
+                if complete_for(&record, q.duration_s) {
                     return Ok(Fetched::Found(record));
                 }
-                plain.get_or_insert(record);
+                keep_better_fallback(&mut fallback, record);
             }
         }
-        match plain {
+
+        // 4. Title-only /api/search?track_name=... fallback when no timing-fitting
+        //    synced match was found yet. Handles YouTube uploads whose title
+        //    doesn't name the artist (channel is a label / lyric channel) and
+        //    cross-script artists; uses strict exact-title + duration matching.
+        let title_target = candidates.first().unwrap_or(q);
+        let bare = lrclib::bare_title(&title_target.title);
+        let title_str = if bare.is_empty() { title_target.title.clone() } else { bare };
+        let title_only_q = TrackQuery {
+            title: title_str,
+            artist: String::new(),
+            album: String::new(),
+            duration_s: title_target.duration_s,
+        };
+        if !title_only_q.title.is_empty() && (job.browser || title_only_q.duration_s > 0) {
+            let max_drift = if job.browser { lrclib::MAX_SYNC_DRIFT_S } else { 4.0 };
+            if let Some(record) = self.search_title_only(job, &title_only_q, max_drift, &mut server_failed)? {
+                if complete_for(&record, q.duration_s) {
+                    return Ok(Fetched::Found(record));
+                }
+                keep_better_fallback(&mut fallback, record);
+            }
+        }
+
+        match fallback {
             Some(record) => Ok(Fetched::Found(record)),
             None => server_failed.map_or(Ok(Fetched::Missing), Err),
         }
+    }
+
+    /// `/api/get` with full signature, then without album.
+    fn try_get(
+        &mut self,
+        job: &Job,
+        q: &TrackQuery,
+        fallback: &mut Option<LrclibRecord>,
+        server_failed: &mut Option<Halt>,
+    ) -> Result<Option<LrclibRecord>, Halt> {
+        let mut urls = vec![lrclib::get_url(q)];
+        if !q.album.is_empty() {
+            urls.push(lrclib::get_url(&TrackQuery { album: String::new(), ..q.clone() }));
+        }
+        for url in urls {
+            let resp = self.call(job, &url)?;
+            match resp.status {
+                200 => match lrclib::parse_get(&resp.body) {
+                    Ok(record) if complete_for(&record, q.duration_s) => return Ok(Some(record)),
+                    Ok(record) if usable(&record) => keep_better_fallback(fallback, record),
+                    Ok(_) => {}
+                    Err(e) => return Err(self.bad_reply(job, "/api/get", &e)),
+                },
+                // No such signature: try the next, looser one.
+                404 => {}
+                // LRCLIB rejected the query shape (e.g. no duration); skip album-less /api/get.
+                400 => break,
+                // Outside source 5xx: fall through to /api/search.
+                s if s >= 500 => {
+                    server_failed.get_or_insert_with(|| self.http_error(job, s));
+                    break;
+                }
+                s => return Err(self.http_error(job, s)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Run `/api/search` for `q` (deduplicated by folded title + primary artist).
+    fn try_search_pair(
+        &mut self,
+        job: &Job,
+        q: &TrackQuery,
+        tried: &mut Vec<(String, String)>,
+        fallback: &mut Option<LrclibRecord>,
+        server_failed: &mut Option<Halt>,
+    ) -> Result<Option<LrclibRecord>, Halt> {
+        let key = (lrclib::fold(&q.title), lrclib::fold(&lrclib::primary_artist(&q.artist)));
+        if key.0.is_empty() || tried.contains(&key) {
+            return Ok(None);
+        }
+        tried.push(key);
+        if let Some(record) = self.search(job, q, server_failed)? {
+            if complete_for(&record, q.duration_s) {
+                return Ok(Some(record));
+            }
+            keep_better_fallback(fallback, record);
+        }
+        Ok(None)
     }
 
     /// `/api/search` by title + primary artist; the best usable match. A
@@ -506,6 +604,55 @@ impl Worker {
         match resp.status {
             200 => match lrclib::parse_search(&resp.body) {
                 Ok(records) => Ok(lrclib::best_match(&records, q).filter(|r| usable(r)).cloned()),
+                Err(e) => Err(self.bad_reply(job, "/api/search", &e)),
+            },
+            400 | 404 => Ok(None),
+            s if s >= 500 => {
+                let failed = self.http_error(job, s);
+                server_failed.get_or_insert(failed);
+                Ok(None)
+            }
+            s => Err(self.http_error(job, s)),
+        }
+    }
+
+    /// `/api/search?q=...` free-text search, scored against `score_q`.
+    fn search_q(
+        &mut self,
+        job: &Job,
+        query: &str,
+        score_q: &TrackQuery,
+        server_failed: &mut Option<Halt>,
+    ) -> Result<Option<LrclibRecord>, Halt> {
+        let resp = self.call(job, &lrclib::query_search_url(query))?;
+        match resp.status {
+            200 => match lrclib::parse_search(&resp.body) {
+                Ok(records) => Ok(lrclib::best_match(&records, score_q).filter(|r| usable(r)).cloned()),
+                Err(e) => Err(self.bad_reply(job, "/api/search", &e)),
+            },
+            400 | 404 => Ok(None),
+            s if s >= 500 => {
+                let failed = self.http_error(job, s);
+                server_failed.get_or_insert(failed);
+                Ok(None)
+            }
+            s => Err(self.http_error(job, s)),
+        }
+    }
+
+    /// `/api/search?track_name=...` without artist, scored strictly by exact
+    /// title and duration.
+    fn search_title_only(
+        &mut self,
+        job: &Job,
+        q: &TrackQuery,
+        max_drift_s: f64,
+        server_failed: &mut Option<Halt>,
+    ) -> Result<Option<LrclibRecord>, Halt> {
+        let resp = self.call(job, &lrclib::search_url(q))?;
+        match resp.status {
+            200 => match lrclib::parse_search(&resp.body) {
+                Ok(records) => Ok(lrclib::best_match_title_only(&records, q, max_drift_s).filter(|r| usable(r)).cloned()),
                 Err(e) => Err(self.bad_reply(job, "/api/search", &e)),
             },
             400 | 404 => Ok(None),
@@ -604,10 +751,19 @@ impl Worker {
     }
 }
 
-/// A record that answers the lookup for good: synced lyrics, or a definite
-/// "instrumental".
-fn complete(r: &LrclibRecord) -> bool {
-    r.instrumental || r.has_full_synced()
+/// A record that answers the lookup for good: timing-fitting synced lyrics,
+/// or a definite "instrumental".
+fn complete_for(r: &LrclibRecord, playing_s: u32) -> bool {
+    r.instrumental || (r.has_full_synced() && lrclib::timing_fits(r.duration, playing_s))
+}
+
+/// Keep the better fallback record (prefer one with synced lyrics over plain-only).
+fn keep_better_fallback(slot: &mut Option<LrclibRecord>, candidate: LrclibRecord) {
+    match slot {
+        None => *slot = Some(candidate),
+        Some(prev) if !prev.has_full_synced() && candidate.has_full_synced() => *slot = Some(candidate),
+        _ => {}
+    }
 }
 
 fn to_result(record: Option<&LrclibRecord>, job: &Job, source: &str) -> LyricsResult {
@@ -712,9 +868,11 @@ mod pure {
     impl CacheEntry {
         pub const VERSION: u32 = 1;
         /// Raised whenever the lookup learns to find songs it used to miss
-        /// (2: subtitle tags and "Song - Artist" video titles), so misses
-        /// from an older lookup are asked again instead of kept for 3 days.
-        pub const LOOKUP: u32 = 2;
+        /// (2: subtitle tags and "Song - Artist" video titles;
+        /// 3: YouTube PWA video titles, apostrophe/diacritic folding, bare-title,
+        /// `/api/search?q=` and strict title-only fallbacks), so misses and
+        /// plain-only hits from an older lookup are asked again.
+        pub const LOOKUP: u32 = 3;
 
         pub fn new(record: Option<LrclibRecord>, now: i64) -> Self {
             Self { v: Self::VERSION, lookup: Self::LOOKUP, fetched_at: now, record }
@@ -727,6 +885,10 @@ mod pure {
             // Synced lyrics and instrumental flags don't go stale.
             if r.has_synced() || r.instrumental {
                 return true;
+            }
+            // Plain-only hits from an older lookup get another chance at synced lyrics.
+            if e.lookup < CacheEntry::LOOKUP {
+                return false;
             }
         } else if e.lookup < CacheEntry::LOOKUP {
             // A miss from a lookup that knew fewer ways to find the song.
